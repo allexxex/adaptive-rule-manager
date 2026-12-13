@@ -18,6 +18,7 @@ const ui = {
   sort: "recent",
   sortAscending: false,
   editing: null,
+  editTarget: null,
   editScope: "",
   editRevision: 0,
   toastTimer: null,
@@ -38,6 +39,11 @@ const errorMessages = {
   "no-adaptive": "当前未启用自适应模式，请先在客户端选择自适应节点。",
   "scope-changed": "当前节点已变化，请刷新后重新操作。",
   "scope-mismatch": "当前节点已变化，请刷新后重新操作。",
+  "publisher-unavailable": "订阅发布器未启用，请先开启配套客户端的规则发布功能。",
+  "publisher-unbound": "请先打开订阅发布设置，绑定当前配置、网络和节点范围。",
+  "kind-changed": "此修改会改变规则的发布范围。请先删除原规则，再按新条件添加。",
+  "rule-kind-changed": "不能直接更换订阅候选的目标或发布范围。请删除原规则后重新添加。",
+  "protected-domain": "目标属于客户端的固定保护域名，不能修改为订阅候选。",
   "revision-conflict": "规则刚刚发生变化，请刷新后重新编辑。",
   "conflict": "规则刚刚发生变化，请刷新后重新编辑。",
   "invalid-domain": "请输入有效域名，例如 example.com。",
@@ -77,6 +83,10 @@ function element(tag, className, text) {
 function readableError(value) {
   const message = typeof value === "string" ? value : value?.message || "请求失败";
   return errorMessages[message] || message.slice(0, 220);
+}
+
+function inventoryRow(row) {
+  return row.decision === "learned-direct" || row.decision === "published-rule";
 }
 
 function toast(message, error = false) {
@@ -120,26 +130,6 @@ function rowKey(row, kind = ui.view === "rules" ? "rule" : "history") {
 function selectedRow() {
   const rows = ui.selectedKind === "rule" ? ui.data.rules : ui.data.history;
   return rows.find((row) => rowKey(row, ui.selectedKind) === ui.selected) || null;
-}
-
-function canonicalDomain(value) {
-  return String(value || "").toLowerCase().replace(/\.$/, "");
-}
-
-function matchingRules(row) {
-  const host = canonicalDomain(row.domain);
-  const path = String(row.processPath || "").replaceAll("/", "\\").toLowerCase();
-  return ui.data.rules.filter((rule) => {
-    const domain = canonicalDomain(rule.domain);
-    return (!rule.expiresAt || rule.expiresAt > Date.now() / 1000)
-      && (host === domain || (rule.match === "suffix" && host.endsWith(`.${domain}`)))
-      && (!rule.port || Number(rule.port) === Number(row.port))
-      && (!rule.processPath || rule.processPath.replaceAll("/", "\\").toLowerCase() === path);
-  }).sort((a, b) => rulePriority(b) - rulePriority(a) || (b.updatedAt || 0) - (a.updatedAt || 0));
-}
-
-function rulePriority(rule) {
-  return (rule.processPath ? 2048 : 0) + (rule.match === "exact" ? 2 : 0) + canonicalDomain(rule.domain).length * 4 + (rule.port ? 1 : 0);
 }
 
 function isDirect(row) {
@@ -224,13 +214,14 @@ function updateControls() {
   $("add-button").disabled = !enabled;
   $("undo-button").disabled = !enabled || !ui.data.canUndo;
   const unreadable = ui.data.historyError === "history-unavailable";
-  $("clear-history-button").disabled = !enabled || (!unreadable && !ui.data.history.some((row) => row.decision !== "learned-direct"));
+  $("clear-history-button").disabled = !enabled || (!unreadable && !ui.data.history.some((row) => !inventoryRow(row)));
   $("clear-history-button").textContent = unreadable ? "重置损坏的历史文件" : "清除近期记录";
   $("clear-history-button").hidden = ui.view === "rules";
   $("export-button").setAttribute("aria-disabled", String(!ui.online || !ui.data.active));
-  $("save-rule").disabled = !enabled || ui.editScope !== ui.data.scope;
-  $("edit-target-button").disabled = !enabled;
+  if ($("rule-dialog").open) previewPublication();
   const row = selectedRow();
+  $("edit-target-button").disabled = !enabled || RulePolicy.fixed(row) || !RulePolicy.tcp(row) ||
+    (ui.selectedKind !== "rule" && RulePolicy.protected(row?.domain));
   $("probe-button").disabled = !enabled || ui.probing || !row || !row.domain || (row.network && String(row.network).toUpperCase() !== "TCP");
   $("probe-button").textContent = ui.probing ? "正在测试，请稍候…" : "测试访问延迟";
   $("include-direct").disabled = $("probe-button").disabled;
@@ -252,9 +243,64 @@ function render() {
   $("program-count").textContent = ui.online || data.history.length ? new Set(data.history.filter((row) => row.processPath || row.process).map((row) => row.processPath || row.process)).size.toLocaleString() : "—";
   $("nav-count").textContent = data.history.length;
   $("nav-rules").textContent = data.rules.length;
+  renderPublisher();
   renderTable();
   renderDetail();
   updateControls();
+}
+
+function publisherConsoleURL() {
+  return RulePolicy.consoleURL(ui.data.publisher?.consoleURL);
+}
+
+function renderPublisher() {
+  const publisher = ui.data.publisher;
+  $("publisher-button").disabled = !ui.online || !publisherConsoleURL();
+  if (!ui.online) {
+    $("publisher-state").textContent = "等待兼容内核";
+    $("publisher-detail").textContent = "请运行支持管理器协议 2 的 Clash Verge Adaptive。";
+  } else if (!publisher) {
+    $("publisher-state").textContent = "订阅发布器未启用";
+    $("publisher-detail").textContent = "在配套客户端的“自适应分流”中找到“本地规则发布器”，点击“开启本机服务”。仅本机规则无需开启。";
+  } else {
+    $("publisher-state").textContent = publisher.status || "订阅发布设置";
+    const bound = publisher.bound && publisher.bound === ui.data.scope;
+    const schedule = [publisher.uploadMinutes && `上传周期 ${publisher.uploadMinutes} 分钟`, publisher.pullMinutes && `建议拉取周期 ${publisher.pullMinutes} 分钟`].filter(Boolean);
+    const mode = publisher.local ? "本机发布" : "远程发布";
+    if (publisher.version) schedule.unshift(`${mode} · 版本 ${publisher.version}`);
+    else schedule.unshift(mode);
+    $("publisher-detail").textContent = (bound
+      ? [...schedule, "保存候选后，还需等待发布和订阅更新"].join("，") + "。"
+      : "请在发布设置中绑定当前范围。范围变化时发布会暂停。")
+      + (publisher.error ? ` ${readableError(publisher.error)}` : "");
+  }
+}
+
+function previewPublication() {
+  const pathMode = $("rule-program").value;
+  const rule = {
+    domain: $("rule-domain").value,
+    match: $("rule-match").value,
+    port: Number($("rule-port").value) || 0,
+    processPath: pathMode === "all" ? "" : "selected-program",
+    expiresAt: RulePolicy.expiresAt($("rule-expiry").value, ui.editing?.expiresAt),
+  };
+  const shared = RulePolicy.sharedCandidate(rule);
+  const stale = ui.editRevision !== ui.data.revision;
+  const wrongScope = ui.editScope !== ui.data.scope;
+  const conflict = RulePolicy.editConflict(rule, ui.editTarget, ui.editing);
+  const warning = wrongScope ? "当前配置、节点或网络已切换。请关闭并重新选择目标。"
+    : stale ? "其他窗口已修改规则。请核对新版本，再继续编辑。"
+    : conflict || (shared && !ui.data.publisher ? "订阅候选需要先启用客户端发布器。若仅供本机使用，可限定程序或选择有效期。"
+      : shared && ui.data.publisher?.bound !== ui.data.scope ? "请先在订阅发布设置中绑定当前范围，再保存这条 TCP 订阅候选。" : "");
+  const preview = !rule.domain.trim() ? "输入目标后可查看发布范围。"
+    : shared ? "订阅候选 · 仅 TCP。绑定当前范围后，由客户端手动或定时发布。手机仍需更新订阅。"
+    : "仅本机 · 规则保存在本机，不会上传到订阅服务。";
+  $("rule-publication").textContent = warning || preview;
+  $("rule-publication").classList.toggle("warning", !!warning);
+  $("reload-rule").hidden = !stale || wrongScope;
+  $("reload-rule").disabled = !ui.online || !ui.data.active || ui.busy;
+  $("save-rule").disabled = !ui.online || !ui.data.active || ui.busy || !!warning || !rule.domain.trim();
 }
 
 function setView(view) {
@@ -333,7 +379,7 @@ function renderTable() {
     const select = element("button", "domain-button", row.domain || "未识别域名");
     select.title = row.domain || "未识别域名";
     tr.addEventListener("click", () => selectRow(row, kind));
-    domainCell.append(select, element("span", "cell-secondary", rules ? `${row.match === "suffix" ? "含子域名" : "精确匹配"} · ${row.port || "全部端口"}` : row.decision === "learned-direct" ? "此前已学习 · 无连接明细" : `${String(row.network || "TCP").toUpperCase()} · ${row.port || "—"}${row.count ? ` · ${row.count} 次` : ""}`));
+    domainCell.append(select, element("span", "cell-secondary", rules ? `${row.match === "suffix" ? "含子域名" : "精确匹配"} · ${row.port || "全部端口"}` : inventoryRow(row) ? "规则候选 · 无连接明细" : `${String(row.network || "TCP").toUpperCase()} · ${row.port || "—"}${row.count ? ` · ${row.count} 次` : ""}`));
     const measured = probeResult(row);
     if (measured) {
       const label = [["direct", "直连"], ["proxy", "代理"]].filter(([id]) => measured[id]).map(([id, name]) => {
@@ -354,6 +400,7 @@ function renderTable() {
     const routeCell = element("td");
     routeCell.append(routeBadge(row));
     if (row.failed) routeCell.append(element("span", "cell-secondary failure-text", "连接失败"));
+    else if (rules) routeCell.append(element("span", "cell-secondary", RulePolicy.publicationLabel(row)));
     else if (isManual(row)) routeCell.append(element("span", "cell-secondary", "手动指定"));
     else routeCell.append(element("span", "cell-secondary", decisionLabel(row.decision)));
     const recent = element("td");
@@ -396,12 +443,14 @@ function renderTable() {
 }
 
 function decisionLabel(decision) {
+  if (decision === "published-rule") return "订阅候选";
   return ({ "race": "自动比较", "cache": "学习记录", "correction": "自动纠正", "tls-probe": "TLS 比较", "fallback": "默认回退", "manual": "手动指定", "manual-direct": "手动直连", "manual-proxy": "手动代理", "fixed": "固定规则", "fixed-rule": "固定规则", "rule": "规则匹配", "learned-direct": "已学直连" })[decision] || (decision ? String(decision) : "自动判断");
 }
 
 function reason(row) {
   if (ui.selectedKind === "rule") return `这条规则指定${isDirect(row) ? "直连" : "使用当前绑定的代理节点"}，${row.match === "suffix" ? "也匹配其下的所有子域名" : "仅精确匹配此域名"}。${row.expiresAt ? "有效期结束后不再匹配。" : "保存后持续生效，直到手动删除。"}`;
   const reasons = {
+    "published-rule": "这是订阅发布库中的有效候选规则，没有最近连接明细。保存候选不代表云端或订阅客户端已完成更新。",
     "race": "内核比较两条路径的连接结果，使用当时先完成的可用路径。",
     "cache": "内核使用此前学习并保存的访问路径。",
     "correction": "此前的访问选择需要调整，内核重新选择了可用路径。",
@@ -444,7 +493,8 @@ function renderDetail() {
   $("detail-content").hidden = !row;
   if (!row) return;
   $("detail-domain").textContent = row.domain || "未识别域名";
-  const badges = [routeBadge(row, ui.selectedKind === "rule" ? "" : row.decision === "learned-direct" ? "已学 " : "上次 ")];
+  const badges = [routeBadge(row, ui.selectedKind === "rule" ? "" : inventoryRow(row) ? "规则 " : "上次 ")];
+  if (ui.selectedKind === "rule") badges.push(badge(RulePolicy.publicationLabel(row), "manual"));
   if (isManual(row)) badges.push(badge("手动指定", "manual"));
   if (row.failed) badges.push(badge("连接失败", "failure"));
   $("detail-badges").replaceChildren(...badges);
@@ -453,28 +503,35 @@ function renderDetail() {
     ...fact(rule ? "适用程序" : "发起程序", rule && !row.processPath ? "所有程序" : programName(row) + (row.pid ? " · PID " + row.pid : "")),
     ...fact("程序路径", row.processPath || (rule ? "不限" : "未提供"), "path"),
     ...fact("目标端口", row.port || (rule ? "全部端口" : "—")),
-    ...fact(rule ? "代理节点" : row.decision === "learned-direct" ? "学习结果" : "上次出口", rule ? (row.action === "DIRECT" ? "DIRECT" : ui.data.node || "—") : row.chosen || "未提供"),
+    ...fact(rule ? "代理节点" : inventoryRow(row) ? "规则路径" : "上次出口", rule ? (row.action === "DIRECT" ? "DIRECT" : ui.data.node || "—") : row.chosen || "未提供"),
   ];
-  if (rule) facts.push(...fact("匹配范围", row.match === "suffix" ? "域名及其子域名" : "仅此域名"), ...fact("有效期", expiry(row)));
+  if (rule) facts.push(...fact("匹配范围", row.match === "suffix" ? "域名及其子域名" : "仅此域名"), ...fact("有效期", expiry(row)), ...fact("发布范围", RulePolicy.publicationLabel(row)));
   else {
-    facts.push(...fact(row.decision === "learned-direct" ? "学习记录" : "最近访问", stamp(row.lastSeen, true)));
-    if (row.decision !== "learned-direct") facts.push(...fact("访问次数", row.count ?? "未提供"));
+    facts.push(...fact(inventoryRow(row) ? "规则记录" : "最近访问", stamp(row.lastSeen, true)));
+    if (!inventoryRow(row)) facts.push(...fact("访问次数", row.count ?? "未提供"));
   }
   $("detail-facts").replaceChildren(...facts);
   $("detail-reason").textContent = reason(row);
-  const matches = rule ? [row] : matchingRules(row);
+  const matches = rule ? [row] : RulePolicy.matching(row, ui.data.rules);
+  const fixed = RulePolicy.fixed(row) || RulePolicy.protected(row.domain);
+  const tcp = RulePolicy.tcp(row);
+  const withdrawal = !rule && tcp && ui.data.publisher?.bound === ui.data.scope &&
+    ui.data.publisher?.rules?.some(r => r.kind === "withdrawn" && r.host === row.domain && r.port === row.port);
   if (!rule) {
-    const next = !ui.online ? "等待内核连接" : !ui.data.active ? "由客户端当前模式决定" : matches.length ? `${matches[0].action === "DIRECT" ? "直连" : `代理 · ${ui.data.node}`}（手动规则）` : "由自适应内核判断";
+    const next = !ui.online ? "等待内核连接" : !ui.data.active ? "由客户端当前模式决定"
+      : !tcp ? "UDP 路径由客户端决定" : fixed ? "按客户端固定规则执行"
+      : withdrawal ? "代理（发布设置已撤回直连）"
+      : matches.length ? `${matches[0].action === "DIRECT" ? "直连" : `代理 · ${ui.data.node}`}（手动规则）` : "由自适应内核判断";
     $("detail-facts").append(...fact("新连接", next));
   }
   $("matching-count").textContent = matches.length;
   const list = document.createDocumentFragment();
-  if (!matches.length) list.append(element("p", "matching-empty", "暂无适用的手动规则，交由内核判断。"));
+  if (!matches.length) list.append(element("p", "matching-empty", !tcp ? "管理器只处理自适应 TCP 连接。" : fixed ? "此目标受客户端固定规则保护，管理器的手动规则不会覆盖它。" : "暂无适用的手动规则，交由内核判断。"));
   for (const match of matches) {
     const card = element("div", "matching-rule");
     const name = element("div", "matching-rule-name");
     name.append(element("span", "", match.domain), badge(match.action === "DIRECT" ? "直连" : "代理", match.action === "DIRECT" ? "direct" : "proxy"));
-    const detail = element("div", "matching-rule-detail", `${match.match === "suffix" ? "含子域名" : "精确匹配"} · ${match.port || "全部端口"} · ${match.processPath ? programName(match) : "所有程序"} · ${expiry(match)}`);
+    const detail = element("div", "matching-rule-detail", `${RulePolicy.publicationLabel(match)} · ${match.match === "suffix" ? "含子域名" : "精确匹配"} · ${match.port || "全部端口"} · ${match.processPath ? programName(match) : "所有程序"} · ${expiry(match)}`);
     const actions = element("div", "matching-rule-actions");
     const edit = element("button", "text-button", "修改");
     edit.disabled = !ui.online || !ui.data.active || ui.busy;
@@ -488,7 +545,7 @@ function renderDetail() {
   }
   if (matches.length > 1) list.append(element("p", "help-text", "有多条适用规则。删除其中一条后，其他匹配规则仍可能生效。"));
   $("matching-rules").replaceChildren(list);
-  $("edit-target-button").textContent = rule ? "修改这条规则" : "为此目标设置规则";
+  $("edit-target-button").textContent = rule ? "修改这条规则" : !tcp ? "仅可修改 TCP 连接" : fixed ? "客户端固定规则优先" : "为此目标设置规则";
   renderProbe(row);
 }
 
@@ -540,13 +597,19 @@ function renderProbe(row) {
 function openRule(rule = null, target = null) {
   if (!ui.online || !ui.data.active || ui.busy) return;
   ui.editing = rule;
+  ui.editTarget = target;
   ui.editScope = ui.data.scope;
   ui.editRevision = ui.data.revision;
   $("rule-form").reset();
   $("dialog-title").textContent = rule ? "修改规则" : "添加规则";
   $("rule-domain").value = rule?.domain || target?.domain || "";
+  $("rule-domain").readOnly = rule?.publication === "shared";
+  $("rule-port").readOnly = rule?.publication === "shared";
   $("rule-match").value = rule?.match || "exact";
   $("rule-port").value = rule?.port || target?.port || "";
+  $("dialog-intro").textContent = rule?.publication === "shared"
+    ? "订阅候选可修改访问方式。若需更换域名或端口，请删除后重新添加。"
+    : "新增规则默认永久保存。请在保存前核对下方发布范围。";
   const select = $("rule-program");
   select.replaceChildren(new Option("所有程序", "all"));
   if (target?.processPath && !rule) select.add(new Option(`仅 ${programName(target)}`, "current"));
@@ -564,14 +627,16 @@ function openRule(rule = null, target = null) {
   keep.textContent = rule?.expiresAt ? `保留原有效期 · ${stamp(rule.expiresAt, true)}` : "保留原有效期";
   $("rule-expiry").value = keep.hidden ? "0" : "keep";
   $("form-error").hidden = true;
+  previewPublication();
   updateControls();
-  $("rule-dialog").showModal();
+  if (!$("rule-dialog").open) $("rule-dialog").showModal();
   $("rule-domain").focus();
 }
 
 async function saveRule(event) {
   event.preventDefault();
-  if (ui.busy) return;
+  previewPublication();
+  if ($("save-rule").disabled) return;
   $("form-error").hidden = true;
   const pathMode = $("rule-program").value;
   const expires = $("rule-expiry").value;
@@ -587,7 +652,7 @@ async function saveRule(event) {
     port: Number($("rule-port").value) || 0,
     processPath,
     action: document.querySelector('input[name="action"]:checked').value,
-    expiresAt: expires === "keep" ? ui.editing.expiresAt : Number(expires) ? Math.floor(Date.now() / 1000) + Number(expires) : 0,
+    expiresAt: RulePolicy.expiresAt(expires, ui.editing?.expiresAt),
   };
   if (ui.editing?.id) rule.id = ui.editing.id;
   ui.busy = true;
@@ -596,7 +661,11 @@ async function saveRule(event) {
     const data = await api("/api/command", { action: "upsert", scope: ui.editScope, revision: ui.editRevision, rule });
     acceptStatus(data);
     $("rule-dialog").close();
-    toast("规则已保存，将用于新建立的连接。");
+    const stored = data.rules.find(r => rule.id ? r.id === rule.id :
+      canonicalDomain(r.domain) === canonicalDomain(rule.domain) && r.match === rule.match
+      && Number(r.port || 0) === rule.port && (r.processPath || "") === rule.processPath);
+    toast(stored?.publication === "shared" ? "已保存 TCP 订阅候选，发布和拉取后才会更新其他设备。"
+      : stored ? "已保存本机规则，将用于新建立的连接。" : "已保存，请在手动规则中核对发布范围。");
   } catch (error) {
     $("form-error").textContent = readableError(error);
     $("form-error").hidden = false;
@@ -699,6 +768,32 @@ $("rule-program").addEventListener("change", () => {
   if (!$("rule-path").hidden) $("rule-path").focus();
 });
 $("rule-form").addEventListener("submit", saveRule);
+$("reload-rule").addEventListener("click", async () => {
+  await refresh();
+  if (!ui.online || ui.editScope !== ui.data.scope || ui.busy) return;
+  const current = ui.editing && ui.data.rules.find(rule => rule.id === ui.editing.id);
+  if (ui.editing && !current) {
+    $("form-error").textContent = "这条规则已删除。请关闭窗口后重新添加。";
+    $("form-error").hidden = false;
+    return;
+  }
+  if (current && JSON.stringify(current) !== JSON.stringify(ui.editing)) {
+    if (!await confirmAction("重新载入此规则？", "这条规则已更改。重新载入会用最新规则替换当前草稿。", "重新载入")) return;
+    if (ui.editScope !== ui.data.scope) return;
+    const latest = ui.data.rules.find(rule => rule.id === current.id);
+    if (latest) openRule(latest);
+    return;
+  }
+  ui.editRevision = ui.data.revision;
+  $("form-error").hidden = true;
+  previewPublication();
+});
+$("rule-form").addEventListener("input", previewPublication);
+$("rule-form").addEventListener("change", previewPublication);
+$("publisher-button").addEventListener("click", () => {
+  const url = publisherConsoleURL();
+  if (url) window.open(url, "_blank", "noopener,noreferrer");
+});
 $("rule-dialog").addEventListener("cancel", (event) => { if (ui.busy) event.preventDefault(); });
 $("confirm-cancel").addEventListener("click", () => finishConfirm(false));
 $("confirm-ok").addEventListener("click", () => finishConfirm(true));

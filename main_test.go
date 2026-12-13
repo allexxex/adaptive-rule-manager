@@ -6,6 +6,38 @@ import (
 	"testing"
 )
 
+func TestManagerProtocolBoundary(t *testing.T) {
+	for _, payload := range []string{
+		`{"rules":[],"history":[],"capabilities":{"protocol":1}}`,
+		`{"rules":[],"history":[],"capabilities":{"protocol":3}}`,
+		`{"rules":null,"history":[],"capabilities":{"protocol":2}}`,
+		`{"rules":[],"history":{},"capabilities":{"protocol":2}}`,
+	} {
+		if managerStatus([]byte(payload)) {
+			t.Fatal("unsupported response accepted")
+		}
+	}
+	if managerStatus([]byte(`{"active":true,"rules":[],"history":[]}`)) {
+		t.Fatal("legacy manager must not be presented as a publishing-compatible core")
+	}
+	if !managerStatus([]byte(`{"rules":[],"history":[],"capabilities":{"protocol":2}}`)) {
+		t.Fatal("supported manager protocol rejected")
+	}
+}
+
+func TestCommandBoundary(t *testing.T) {
+	for _, action := range []string{"upsert", "delete", "undo", "probe", "clear-history"} {
+		if !validCommand([]byte(`{"action":"` + action + `"}`)) {
+			t.Fatal(action)
+		}
+	}
+	for _, payload := range []string{`{}`, `not json`, `{"action":"publish"}`, `{"action":"status"}`, `{"action":"bind"}`} {
+		if validCommand([]byte(payload)) {
+			t.Fatal("unexpected action forwarded")
+		}
+	}
+}
+
 func TestLocalSessionBoundary(t *testing.T) {
 	a := &app{token: "test-token", host: "127.0.0.1:3456", files: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })}
 	for _, tt := range []struct {

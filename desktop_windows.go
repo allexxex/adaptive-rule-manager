@@ -5,9 +5,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 var user32 = syscall.NewLazyDLL("user32.dll")
@@ -29,19 +33,123 @@ func reopenExisting() bool {
 
 func wide(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
 
+const (
+	clientProduct    = "Clash Verge Adaptive"
+	clientExecutable = "clash-verge-adaptive.exe"
+	clientKey        = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\` + clientProduct
+)
+
+// The x64 NSIS perMachine installer writes this product-specific HKLM record.
+// Never execute an uninstall command, expand environment values or probe PATH.
+func installedClientDir() (string, error) {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, clientKey, registry.QUERY_VALUE|registry.WOW64_64KEY)
+	if err != nil {
+		return "", err
+	}
+	defer key.Close()
+	return nsisClientDir(key.GetStringValue)
+}
+
+func nsisClientDir(read func(string) (string, uint32, error)) (string, error) {
+	for _, field := range []struct{ name, want string }{
+		{"DisplayName", clientProduct},
+		{"Publisher", "Clash Verge Adaptive contributors"},
+		{"MainBinaryName", clientExecutable},
+	} {
+		value, kind, err := read(field.name)
+		if err != nil || kind != registry.SZ || value != field.want {
+			return "", os.ErrInvalid
+		}
+	}
+	dir, kind, err := read("InstallLocation")
+	if err != nil || kind != registry.SZ {
+		return "", os.ErrInvalid
+	}
+	if len(dir) >= 2 && dir[0] == '"' && dir[len(dir)-1] == '"' {
+		dir = dir[1 : len(dir)-1]
+	}
+	dir = strings.TrimSuffix(dir, `\`)
+	if len(dir) <= 3 || len(filepath.VolumeName(dir)) != 2 || !filepath.IsAbs(dir) ||
+		filepath.Clean(dir) != dir || !filepath.IsLocal(dir[3:]) || strings.ContainsAny(dir, "\"%\x00") {
+		return "", os.ErrInvalid
+	}
+	root, err := windows.UTF16PtrFromString(dir[:3])
+	if err != nil || windows.GetDriveType(root) != windows.DRIVE_FIXED {
+		return "", os.ErrInvalid
+	}
+	// Check each component before descending through a possible junction.
+	for i := 3; i <= len(dir); i++ {
+		if i != len(dir) && dir[i] != '\\' {
+			continue
+		}
+		if dir[i-1] == '.' || dir[i-1] == ' ' {
+			return "", os.ErrInvalid
+		}
+		path, err := windows.UTF16PtrFromString(dir[:i])
+		if err != nil {
+			return "", err
+		}
+		attr, err := windows.GetFileAttributes(path)
+		if err != nil || attr&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || attr&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return "", os.ErrInvalid
+		}
+	}
+	return dir, nil
+}
+
+func regularFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return os.ErrInvalid
+	}
+	return nil
+}
+
+func companionPath(self string, lookup func() (string, error)) (string, error) {
+	if !filepath.IsAbs(self) {
+		return "", os.ErrInvalid
+	}
+	dir := filepath.Dir(self)
+	names := []string{clientExecutable}
+	// A portable marker pins this copy, even if its files are incomplete.
+	if err := regularFile(filepath.Join(dir, "portable.flag")); err == nil {
+		names = append(names, "Clash Verge Adaptive.exe")
+	} else if os.IsNotExist(err) {
+		dir, err = lookup()
+		if err != nil {
+			return "", err
+		}
+	} else {
+		return "", err
+	}
+	if err := regularFile(filepath.Join(dir, "verge-mihomo-adaptive.exe")); err != nil {
+		return "", err
+	}
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		if err := regularFile(path); err == nil {
+			return path, nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+	return "", os.ErrNotExist
+}
+
 func openCompanion() error {
 	self, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(self)
-	for _, name := range []string{"portable.flag", "verge-mihomo-adaptive.exe", "Clash Verge Adaptive.exe"} {
-		if _, err = os.Stat(filepath.Join(dir, name)); err != nil {
-			return err
-		}
+	path, err := companionPath(self, installedClientDir)
+	if err != nil {
+		return err
 	}
-	cmd := exec.Command(filepath.Join(dir, "Clash Verge Adaptive.exe"))
-	cmd.Dir = dir
+	cmd := exec.Command(path)
+	cmd.Dir = filepath.Dir(path)
 	if err = cmd.Start(); err != nil {
 		return err
 	}

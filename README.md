@@ -1,33 +1,52 @@
 # 自适应规则管理器
 
-Windows x64 便携版。用户操作见 [使用说明](使用说明.txt)。交付的源码包中，三个项目位于同一目录。管理器通过配套内核的本机 Windows 命名管道读写规则。桌面客户端会为具体配置和节点生成作用域。
+Windows x64 本机工具，用于查看 Clash Verge Adaptive 的连接记录、管理永久或限时规则、比较直连与代理的 TLS 延迟。它与 [Clash 客户端](https://github.com/allexxex/clash-verge-adaptive)、[自适应订阅服务](https://github.com/allexxex/adaptive-subscription)分别开发和发布。
 
-## 重新构建
+## 快速开始
 
-使用 PowerShell 7、Go 1.26.12、LLVM MinGW x64 windres 和 Node 26。依赖未缓存时需联网获取。在源码包的 adaptive-rule-manager 目录执行以下命令。
+1. 从 [管理器发布页](https://github.com/allexxex/adaptive-rule-manager/releases) 下载并完整解压 Windows x64 便携包。另从 [客户端发布页](https://github.com/allexxex/clash-verge-adaptive/releases) 获取 Clash Verge Adaptive 0.1.0 安装版或便携版。管理器要求 **manager protocol 2**，旧 `0.1.0-rc.3-rules.2` 不含此接口。
+2. 启动一个配套客户端，进入“自适应分流”，选择节点并确认启用。运行 `自适应规则管理器.exe`，等右上角显示“已连接 · 自适应已启用”。
+3. 用目标程序新建一次连接。在“连接记录”搜索域名或程序，点开记录查看可用的程序路径、PID 和上次出口。勾选“同时测试直连”再点“测试访问延迟”，可比较直连和代理的 TCP 建连与 TLS 握手耗时。直连会让目标看到本机直连出口地址。
+4. 点“为此目标设置规则”，选择“直连”或“代理”。只想改当前程序时，在“发起程序”选该程序并确认显示“仅本机”。点“保存规则”后重新连接验证。可用“撤销上次修改”，也可在“手动规则”中修改或删除。
+
+## 启动配套客户端
+
+管理器可单独存放。若客户端已经运行，管理器会自动连接。需要从管理器启动时，点“打开配套客户端”。
+
+- **安装版**支持 Windows x64 全机安装。按钮只读取该产品的 64 位系统安装记录，核对产品、发布者、主程序名、本机安装目录和配套内核。支持安装向导指定的本地固定磁盘目录。无法识别时，请从开始菜单启动客户端。
+- **便携版**可直接手动启动。要使用上述按钮，请把管理器 EXE 放在配套便携目录，保留 `portable.flag` 和 `verge-mihomo-adaptive.exe`。优先打开同目录的 `clash-verge-adaptive.exe`，缺少时兼容 `Clash Verge Adaptive.exe`。有便携标记时不会切换到安装版。两种模式都不搜索 PATH。
+
+## 手动规则和订阅
+
+新增规则默认永久保存。只有明确选择期限才会到期。管理器只调整自适应模式下新建的 TCP MATCH 连接。固定规则优先。精确域名、具体端口、所有程序、永久规则可成为 TCP 订阅候选。其余规则仅本机生效。共享覆盖优先于本机规则。
+
+要保存订阅候选，在配套客户端“自适应分流”下的“本地规则发布器”点击“开启本机服务”，再点“打开管理页”。在“发布设置”核对并授权当前环境。开启本机服务不会自动上传。跨设备同步需配置本人专属的网站地址与读写密钥、上传规则，再在其他设备更新订阅。管理器不接收机场订阅，不保存云账户密码，也不上传连接历史或程序路径。原订阅导入和定时更新由配套客户端与服务负责。详见 [使用说明](使用说明.txt)。
+
+## 独立构建
+
+需要 Windows x64、PowerShell 7、Go 1.26.12、MinGW x64 `windres`。Node 26 用于 JavaScript 和联调测试。首次下载依赖需要网络。构建不要求相邻 Clash 源码，不构建或替换任何客户端内核。
 
 ```powershell
-./Build.ps1
+./Build.ps1 -Go C:/toolchains/go/bin/go.exe -Windres C:/toolchains/mingw/bin/windres.exe
+./Test.ps1 -Go C:/toolchains/go/bin/go.exe -Node C:/toolchains/node/node.exe
+./Package.ps1 -Go C:/toolchains/go/bin/go.exe -Windres C:/toolchains/mingw/bin/windres.exe -Node C:/toolchains/node/node.exe
 ```
 
-可传入 -Go、-Windres 的绝对路径和 -Core 源码目录。仅构建管理器使用 -ManagerOnly。脚本从原始图标绘制代码生成 Windows 资源，编译内嵌界面，并构建带 with_gvisor 的内核。产物在 build。管理器改名为「自适应规则管理器.exe」后，与 verge-mihomo-adaptive.exe、Clash Verge Adaptive.exe、portable.flag 和 resources 放在同一可写目录。请在新的便携目录验证。
+工具在 PATH 时可省略对应参数。Build.ps1 生成 `build/manager.exe`。Package.ps1 从独立临时目录构建，校验文件清单、解压运行并测试成功后输出便携 ZIP 和 SHA-256。重复打包请指定新的 `-OutputDirectory`。默认限制 Go 并行数为 2、内存目标为 512 MiB。应用版本见 `VERSION`。
 
-桌面客户端的编译步骤在 [桌面构建文档](../clash-verge-adaptive/docs/shadowrocket-subscription.md) 的 Build and review 一节。需要 MSVC x64、Windows SDK、Rust、pnpm 及上游资源。在编译客户端前，将上一步构建的内核复制到客户端 src-tauri/sidecar/verge-mihomo-adaptive-x86_64-pc-windows-msvc.exe。地理数据库可取自配套 Windows 包的 resources。桌面构建时使用 split-desktop。源码包不含依赖缓存、第三方工具链或个人配置。
+## 隔离联调
 
-## 本机集成测试
-
-关闭其他测试用 Adaptive 实例，保留日用客户端的设置。测试使用本机回环地址、独立配置、临时证书和模拟代理，不需要用户订阅。先运行以下命令可单独检查内核。
+先从客户端源码单独构建兼容内核，再显式指定其路径。打包时可用相同参数对解压后的程序执行联调。
 
 ```powershell
-$env:MANAGER_GO = (Get-Command go.exe).Source
-node test/integration.mjs build/verge-mihomo-adaptive.exe
+./Test.ps1 -Go C:/toolchains/go/bin/go.exe -Core C:/test-builds/verge-mihomo-adaptive.exe
+./Package.ps1 -Core C:/test-builds/verge-mihomo-adaptive.exe -OutputDirectory ./build/verified
 ```
 
-也可以在同一目录运行下列脚本同时检查管理器。它在集成测试结束前运行一次桌面接口测试。临时目录可能含模拟环境的短期密钥或本机程序路径，不随软件分发。
+测试使用随机命名管道、独立临时配置和本机模拟 HTTP/TLS/DNS，关闭 TUN。管理器通过 `--pipe` 仅连接本次测试内核，不自动操作日用客户端。测试产物留在 `build/`，可能含短期测试凭据和本机路径，不进入发布包。
 
-```powershell
-$env:MANAGER_GO = (Get-Command go.exe).Source
-./test/Run-Both.ps1
-```
+无 `-Core` 的测试覆盖本机会话和命名管道、永久默认值、发布范围、表单处理和冲突恢复。安装版和便携版查找测试使用模拟注册表值及临时文件，不启动客户端。如果已构建管理器，还会用模拟管道验证实际 EXE 的版本、资源、导出和协议切换。CI 使用这一模式。
 
-管理器窗口每次启动绑定本机随机端口，认证信息保存在页面会话内。正式运行无需测试参数。若历史文件损坏，内核保留原文件并提示用户，重置前应先在客户端关闭时备份。手动规则单独保存。版本或节点不匹配会拒绝写入。
+指定 `-Core` 后，测试在本机创建独立发布器和模拟代理，保存精确域名规则、切换出口、撤销及删除，核对新连接的实际出口，并逐条验证直连、代理和 Shadowrocket 三份发布文件。另用进程、子域名、所有端口、限时和 IP 五类本机规则验证发布边界。测试不需要真实机场、云账户或公网节点。
+
+源码与许可证见 [SOURCE.md](SOURCE.md) 和 [LICENSE](LICENSE)。

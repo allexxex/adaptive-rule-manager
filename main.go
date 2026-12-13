@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -25,6 +27,8 @@ var assets embed.FS
 
 const pipePrefix = `\\.\pipe\verge-mihomo-adaptive-local-`
 
+var version = "development"
+
 type bridge struct {
 	mu       sync.Mutex
 	fixed    string
@@ -33,17 +37,47 @@ type bridge struct {
 }
 
 const statusRequest = `{"action":"status"}`
+const managerProtocol = 2
 
 func managerStatus(data []byte) bool {
 	var s struct {
-		Rules   json.RawMessage `json:"rules"`
-		History json.RawMessage `json:"history"`
+		Rules        json.RawMessage `json:"rules"`
+		History      json.RawMessage `json:"history"`
+		Capabilities struct {
+			Protocol int `json:"protocol"`
+		} `json:"capabilities"`
 	}
-	return json.Unmarshal(data, &s) == nil && len(s.Rules) > 0 && s.Rules[0] == '[' && len(s.History) > 0 && s.History[0] == '['
+	return json.Unmarshal(data, &s) == nil && s.Capabilities.Protocol == managerProtocol &&
+		len(s.Rules) > 0 && s.Rules[0] == '[' && len(s.History) > 0 && s.History[0] == '['
+}
+
+func validCommand(payload []byte) bool {
+	var cmd struct {
+		Action string `json:"action"`
+	}
+	if json.Unmarshal(payload, &cmd) != nil {
+		return false
+	}
+	switch cmd.Action {
+	case "upsert", "delete", "undo", "probe", "clear-history":
+		return true
+	}
+	return false
+}
+
+func (b *bridge) invalidate(client *http.Client) ([]byte, int, error) {
+	b.mu.Lock()
+	if b.client == client {
+		b.client = nil
+	}
+	b.mu.Unlock()
+	return nil, 503, errors.New("连接已断开或内核不支持管理器协议 2，正在等待重新连接")
 }
 
 func (b *bridge) call(ctx context.Context, payload []byte) ([]byte, int, error) {
 	b.mu.Lock()
+	justChecked := false
+	var initial []byte
 	if b.client == nil {
 		paths := []string{b.fixed}
 		if b.fixed == "" {
@@ -66,6 +100,8 @@ func (b *bridge) call(ctx context.Context, payload []byte) ([]byte, int, error) 
 					return nil, 503, errors.New("检测到多个配套内核，请关闭多余的 Adaptive 实例")
 				}
 				foundClient = client
+				initial = data
+				justChecked = true
 			}
 		}
 		b.client = foundClient
@@ -73,18 +109,25 @@ func (b *bridge) call(ctx context.Context, payload []byte) ([]byte, int, error) 
 	client := b.client
 	b.mu.Unlock()
 	if client == nil {
-		return nil, 503, errors.New("未找到支持规则管理的内核，请启动本次配套版本")
+		return nil, 503, errors.New("请启动支持管理器协议 2 的 Clash Verge Adaptive 客户端")
+	}
+	status := string(payload) == statusRequest
+	if justChecked && status {
+		return initial, 200, nil
+	}
+	// Clients are cached across polls, but restarting a core can reuse its
+	// pipe. Check compatibility immediately before forwarding a command.
+	if !status && !justChecked {
+		data, code, err := coreCall(ctx, client, []byte(statusRequest))
+		if err != nil || code != 200 || !managerStatus(data) {
+			return b.invalidate(client)
+		}
 	}
 	data, code, err := coreCall(ctx, client, payload)
 	// A different client version may have taken over the same pipe. Invalidate
 	// it for the next poll and never replay a possibly committed change.
-	if err != nil || code == 404 || code == 405 || (string(payload) == statusRequest && (code != 200 || !managerStatus(data))) {
-		b.mu.Lock()
-		if b.client == client {
-			b.client = nil
-		}
-		b.mu.Unlock()
-		return nil, 503, errors.New("与配套内核的连接已断开，正在等待重新连接")
+	if err != nil || code == 404 || code == 405 || (status && (code != 200 || !managerStatus(data))) {
+		return b.invalidate(client)
 	}
 	return data, code, nil
 }
@@ -115,7 +158,11 @@ func coreCall(ctx context.Context, client *http.Client, data []byte) ([]byte, in
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	const limit = 32 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if len(body) > limit {
+		return nil, 0, errors.New("manager response too large")
+	}
 	return body, resp.StatusCode, err
 }
 
@@ -150,7 +197,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if err := openCompanion(); err != nil {
 			w.WriteHeader(http.StatusConflict)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "无法打开配套客户端，请完整解压便携包，并检查同目录的程序和 portable.flag。"})
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "无法打开 Clash Verge Adaptive。请从开始菜单手动启动安装版，或检查管理器同目录的便携标记、客户端和配套内核是否齐全。"})
 			return
 		}
 		_, _ = w.Write([]byte(`{"ok":true}`))
@@ -167,13 +214,13 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case (r.URL.Path == "/api/status" || r.URL.Path == "/api/export") && r.Method == "GET":
 		case r.URL.Path == "/api/command" && r.Method == "POST":
-			if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			if media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || media != "application/json" {
 				http.Error(w, "JSON required", 415)
 				return
 			}
 			var err error
 			payload, err = io.ReadAll(http.MaxBytesReader(w, r.Body, 128<<10))
-			if err != nil || !json.Valid(payload) {
+			if err != nil || !validCommand(payload) {
 				http.Error(w, "Invalid request", 400)
 				return
 			}
@@ -213,10 +260,15 @@ func secureEqual(a, b string) bool {
 }
 
 func main() {
+	showVersion := flag.Bool("version", false, "Print the manager version")
 	pipe := flag.String("pipe", "", "Explicit Adaptive named pipe")
 	noOpen := flag.Bool("no-open", false, "Do not open the window")
 	ready := flag.String("ready-file", "", "Write local test readiness information")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("Adaptive Rule Manager " + version)
+		return
+	}
 	if !*noOpen && reopenExisting() {
 		return
 	}

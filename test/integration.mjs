@@ -10,18 +10,22 @@ import path from 'node:path'
 import tls from 'node:tls'
 import {setTimeout as delay} from 'node:timers/promises'
 import {fileURLToPath} from 'node:url'
+import {checkPublished, openPublisher} from './publisher.mjs'
 
 const directory = path.dirname(fileURLToPath(import.meta.url))
 const app = path.dirname(directory)
-const binary = path.resolve(process.argv[2] || path.join(app,'build/verge-mihomo-adaptive.exe'))
-const go = process.env.MANAGER_GO || path.resolve(app,'../.toolchain/go-updated/go/bin/go.exe')
+assert.ok(process.argv[2], 'Usage: node test/integration.mjs <compatible-core.exe>')
+const binary = path.resolve(process.argv[2])
+const go = process.env.MANAGER_GO || 'go.exe'
 const generated = spawnSync(go,['run',path.join(directory,'cert.go')],{encoding:'utf8',windowsHide:true})
 assert.equal(generated.status,0,generated.stderr)
 const {cert,key} = JSON.parse(generated.stdout)
 await mkdir(path.join(app,'build'),{recursive:true})
 const root = await mkdtemp(path.join(app,'build/integration-'))
 const pipe = '\\\\.\\pipe\\verge-mihomo-adaptive-local-manager-test-'+randomUUID()
-const scope = 'a'.repeat(64), otherScope = 'b'.repeat(64)
+let scope = '', otherScope = '', publisher, rulePort, sitePort
+const publisherDirectory = path.join(root,'publisher')
+await mkdir(publisherDirectory)
 const sockets = new Set(), servers = [], deliveries = [], assertions = []
 const counts = {directTLS:0,proxyTLS:0,applicationBytes:0,proxyConnects:0}
 let proc, cfg, logs=''
@@ -45,12 +49,21 @@ async function listen(server) {
   await once(server,'listening')
   return server.address().port
 }
+async function availablePort() {
+  const server = net.createServer()
+  const port = await listen(server)
+  await new Promise(resolve => server.close(resolve))
+  return port
+}
 function payload(socket,route) {
   let buf=''
   socket.on('data',data=>{
     buf+=data.toString()
     if(!buf.includes('\n'))return
-    assert.match(buf,/^manager-[a-f0-9-]+\n$/)
+    if (!/^manager-[a-f0-9-]+\n$/.test(buf)) {
+      socket.destroy()
+      return
+    }
     deliveries.push({id:buf.trim(),route})
     socket.write(route+' '+buf)
     buf=''
@@ -76,7 +89,7 @@ async function manager(command={action:'status'}) {
 async function change(action,fields={}) {
   const status=await manager()
   const result=await manager({action,scope:status.scope,revision:status.revision,...fields})
-  assert.equal(result.error,undefined,JSON.stringify(result))
+  assert.equal(result.error,undefined,'Manager rejected ' + action + ': ' + (result.error || ''))
   return result
 }
 async function add(domain,action,fields={}) {
@@ -89,14 +102,26 @@ async function apply() {
 }
 async function start() {
   logs=''
-  const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.toUpperCase().startsWith('CLASH_') && k!=='VERGE_ROUTE_SYNC_KEY'))
+  const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.toUpperCase().startsWith('CLASH_') && !k.toUpperCase().startsWith('CVA_') && k!=='VERGE_ROUTE_SYNC_KEY'))
+  Object.assign(env,{CVA_RULE_DIR:publisherDirectory,CVA_RULE_PORT:String(rulePort),CVA_SITE_PORT:String(sitePort),GOMAXPROCS:'2',GOMEMLIMIT:'512MiB'})
   proc=spawn(binary,['-d',root,'-f','-','-ext-ctl-pipe',pipe],{cwd:root,windowsHide:true,env,stdio:['pipe','pipe','pipe']})
   proc.stdout.on('data',b=>logs+=b)
   proc.stderr.on('data',b=>logs+=b)
   proc.stdin.end(JSON.stringify(cfg))
   await until('core startup',async()=>{ if(proc.exitCode!==null)throw new Error('Core exited '+logs);return (await api('/version')).code===200 })
   await apply()
-  assert.equal((await manager()).active,true)
+  const ready = await until('manager and publisher startup', async () => {
+    const live = await manager()
+    return live.active && live.publisher?.consoleURL && live
+  })
+  const address = ready.publisher.consoleURL
+  await until('current publisher shortcut', async () => {
+    const shortcut = await readFile(path.join(publisherDirectory,'admin.url'),'utf8')
+    return shortcut.match(/^URL=(.+)$/m)?.[1].trim() === address
+  })
+  publisher = await openPublisher(address, rulePort, sitePort)
+  const state = await publisher.api('/api/state')
+  if (!state.bound) await publisher.api('/api/action',{action:'bind',scope:(await manager()).scope})
 }
 async function stop() {
   if(proc && proc.exitCode===null && proc.signalCode===null) { const done=once(proc,'exit');proc.kill();await done }
@@ -127,7 +152,7 @@ async function check(domain,port,route,decision) {
 async function holdForUI(tlsPort,directPort) {
   if(!process.env.MANAGER_HOLD_FILE)return
   await check('learn.manager.test',directPort,'chosen','manual-proxy')
-  await check('child.fixed.manager.test',directPort,'DIRECT','manual-direct')
+  await check('child.suffix.manager.test',directPort,'DIRECT','manual-direct')
   const socket=net.connect(cfg['mixed-port'],'127.0.0.1')
   socket.on('error',()=>{})
   await once(socket,'connect')
@@ -141,7 +166,7 @@ async function holdForUI(tlsPort,directPort) {
   const releaseFile=readyFile+'.continue'
   const seconds=Number(process.env.MANAGER_HOLD_SECONDS||480)
   const deadline=Date.now()+seconds*1000
-  const info={pid:process.pid,root,pipe,scope,mixedPort:cfg['mixed-port'],directPort,tlsPort,domain:'tls.manager.test',releaseFile,expiresAt:new Date(deadline).toISOString()}
+  const info={pid:process.pid,root,pipe,scope,rulePort,sitePort,mixedPort:cfg['mixed-port'],directPort,tlsPort,domain:'tls.manager.test',releaseFile,expiresAt:new Date(deadline).toISOString()}
   await writeFile(readyFile,JSON.stringify(info,null,2))
   console.log('UI FIXTURE READY',readyFile)
   while(Date.now()<deadline) {
@@ -171,6 +196,7 @@ try {
   const direct2=await listen(net.createServer(s=>payload(s,'DIRECT')))
   const tlsDirect=await listen(tls.createServer({cert,key},s=>{counts.directTLS++;s.on('data',b=>counts.applicationBytes+=b.length)}))
   const tlsProxy=await listen(tls.createServer({cert,key},s=>{counts.proxyTLS++;s.on('data',b=>counts.applicationBytes+=b.length)}))
+  const proof=await listen(tls.createServer({cert,key},s=>{counts.proofTLS=(counts.proofTLS||0)+1;s.on('data',b=>counts.applicationBytes+=b.length)}))
   const badTLS=await listen(net.createServer(s=>s.end('not tls\n')))
   const proxy=await listen(net.createServer(s=>{
     let buf=Buffer.alloc(0)
@@ -183,8 +209,9 @@ try {
       const port=Number(found[2])
       setTimeout(()=>{
         if(s.destroyed)return
-        if(port===tlsDirect||port===badTLS) {
-          const target=net.connect(port===tlsDirect?tlsProxy:badTLS,'127.0.0.1');keep(target)
+        const checkForwarding=port===443 && found[1]==='www.gstatic.com'
+        if(checkForwarding||port===tlsDirect||port===badTLS) {
+          const target=net.connect(checkForwarding?proof:port===tlsDirect?tlsProxy:badTLS,'127.0.0.1');keep(target)
           target.once('connect',()=>{s.write('HTTP/1.1 200 Connection Established\r\n\r\n');s.pipe(target);target.pipe(s)})
           s.on('close',()=>target.destroy())
         } else {s.write('HTTP/1.1 200 Connection Established\r\n\r\n');payload(s,'chosen')}
@@ -199,21 +226,27 @@ try {
   const tcpAPI=await listen(controllerReserve)
   await new Promise(resolve=>controllerReserve.close(resolve))
   const resolver='127.0.0.1:'+dns.address().port
+  rulePort=await availablePort()
+  sitePort=await availablePort()
   cfg={mode:'rule',ipv6:false,'allow-lan':false,'mixed-port':mixed,'log-level':'warning','find-process-mode':'strict',
     'external-controller':'127.0.0.1:'+tcpAPI,'external-controller-pipe':pipe,tun:{enable:false},sniffer:{enable:false},
     dns:{enable:true,ipv6:false,'use-hosts':false,'use-system-hosts':false,'default-nameserver':[resolver],nameserver:[resolver]},
     tls:{'custom-certifactes':[cert]},
     proxies:[{name:'chosen',type:'http',server:'127.0.0.1',port:proxy}],
-    'proxy-groups':[{name:'VERGE-ADAPTIVE',type:'fallback','destination-aware':true,'destination-scope':scope,hidden:true,proxies:['DIRECT','chosen']}],
+    'proxy-groups':[{name:'VERGE-ADAPTIVE',type:'fallback','destination-aware':true,'destination-network':'manager-test-a',hidden:true,proxies:['DIRECT','chosen']}],
     rules:['DOMAIN-SUFFIX,fixed.manager.test,chosen','NETWORK,UDP,chosen','NETWORK,UDP,REJECT','MATCH,VERGE-ADAPTIVE']}
   await start()
   let status=await manager()
-  assert.equal(status.scope,scope);assert.equal(status.node,'chosen');assert.deepEqual(status.rules,[])
+  scope=status.scope
+  assert.match(scope,/^[a-f0-9]{64}$/)
+  otherScope=scope==='b'.repeat(64)?'c'.repeat(64):'b'.repeat(64)
+  assert.equal(status.capabilities.protocol,2);assert.equal(status.node,'chosen');assert.deepEqual(status.rules,[])
   pass('active source and empty state')
   const exposed=await fetch('http://127.0.0.1:'+tcpAPI+'/adaptive/manager',{method:'POST',body:'{"action":"status"}'})
   assert.equal(exposed.status,404)
   pass('manager API absent from TCP controller')
   const initial=await check('learn.manager.test',direct,'DIRECT','race')
+  assert.ok(counts.proofTLS>0,'Adaptive forwarding proof must succeed inside the fixture')
   assert.ok(initial.metadata.processPath.toLowerCase().endsWith('node.exe'),JSON.stringify(initial.metadata))
   assert.equal(initial.metadata.process.toLowerCase(),'node.exe')
   await check('learn.manager.test',direct,'DIRECT','cache')
@@ -232,13 +265,30 @@ try {
   await check('learn.manager.test',direct,'chosen','manual-proxy')
   pass('restore automatic and undo')
   const fixed=await add('fixed.manager.test','DIRECT',{match:'suffix'})
-  await check('child.fixed.manager.test',direct,'DIRECT','manual-direct')
-  pass('suffix override precedes fixed proxy rule')
-  await add('port.manager.test','PROXY',{port:direct})
+  await check('child.fixed.manager.test',direct,'chosen','fixed-rule')
+  await add('suffix.manager.test','DIRECT',{match:'suffix'})
+  await check('child.suffix.manager.test',direct,'DIRECT','manual-direct')
+  pass('fixed rules remain authoritative and suffix overrides apply to adaptive MATCH')
+  const shared=await add('port.manager.test','PROXY',{port:direct})
+  assert.equal(shared.publication,'shared')
   await check('port.manager.test',direct,'chosen','manual-proxy')
   await check('port.manager.test',direct2,'DIRECT')
   await check('notport.manager.test',direct,'DIRECT')
   pass('port and domain boundaries')
+  const privateConditions = [
+    ['private-process.manager.test', {port:direct,processPath:initial.metadata.processPath}],
+    ['private-suffix.manager.test', {port:direct,match:'suffix'}],
+    ['private-allports.manager.test', {}],
+    ['private-time.manager.test', {port:direct,expiresAt:Math.floor(Date.now()/1000)+3600}],
+    ['192.0.2.77', {port:direct}],
+  ]
+  for(const [domain, fields] of privateConditions) {
+    const saved=await add(domain,'PROXY',fields)
+    assert.equal(saved?.publication,'local-only')
+  }
+  const snapshot=await publisher.publish(scope)
+  checkPublished(snapshot.files,'port.manager.test',direct,'PROXY',privateConditions.map(([domain])=>domain))
+  pass('exact TCP publication preserves host, port and path; five local-only rule kinds excluded')
   await add('process.manager.test','PROXY',{processPath:initial.metadata.processPath.toUpperCase()})
   await check('process.manager.test',direct,'chosen','manual-proxy')
   await add('other-process.manager.test','PROXY',{processPath:'C:\\nonexistent\\different.exe'})
@@ -264,10 +314,11 @@ try {
   await check('learn.manager.test',direct,'DIRECT','')
   cfg.mode='rule';await apply()
   pass('ordinary direct and global modes ignore overrides')
-  cfg['proxy-groups'][0]['destination-scope']=otherScope;await apply()
+  cfg['proxy-groups'][0]['destination-network']='manager-test-b';await apply()
+  assert.notEqual((await manager()).scope,scope)
   assert.deepEqual((await manager()).rules,[])
   await check('learn.manager.test',direct,'DIRECT')
-  cfg['proxy-groups'][0]['destination-scope']=scope;await apply()
+  cfg['proxy-groups'][0]['destination-network']='manager-test-a';await apply()
   await check('learn.manager.test',direct,'chosen','manual-proxy')
   pass('node scope isolation and restoration')
   const persisted=await manager()
@@ -283,13 +334,15 @@ try {
   const restored=await manager()
   assert.equal(restored.revision,persisted.revision);assert.equal(restored.rules.length,persisted.rules.length)
   assert.ok(restored.history.some(r=>r.domain==='learn.manager.test' && r.processPath && r.count>=1))
+  assert.equal(restored.rules.find(r=>r.id===shared.id)?.publication,'shared')
+  checkPublished((await publisher.publish(scope)).files,'port.manager.test',direct,'PROXY',privateConditions.map(([domain])=>domain))
   await check('learn.manager.test',direct,'chosen','manual-proxy')
   pass('manual rules and encrypted 72-hour connection history survive restart')
   const cleared=await change('clear-history')
-  assert.deepEqual(cleared.history,[])
+  assert.deepEqual(cleared.history.filter(row=>row.decision!=='published-rule'),[])
   assert.equal(cleared.rules.length,restored.rules.length)
   await stop();await start()
-  assert.deepEqual((await manager()).history,[])
+  assert.deepEqual((await manager()).history.filter(row=>row.decision!=='published-rule'),[])
   pass('clear-history persists without deleting manual rules')
   const directBefore=counts.directTLS
   let measured=await manager({action:'probe',scope,domain:'tls.manager.test',port:tlsDirect})

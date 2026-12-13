@@ -1,36 +1,34 @@
 #Requires -Version 7.0
 param(
-    [string]$Core = (Join-Path $PSScriptRoot '../mihomo-locality'),
     [string]$Go = 'go.exe',
     [string]$Windres = 'windres.exe',
-    [switch]$ManagerOnly
+    [string]$Version = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'VERSION') -Raw).Trim(),
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'build')
 )
 $ErrorActionPreference = 'Stop'
-if (!$IsWindows) { throw 'Run in PowerShell 7 on Windows x64' }
-$out = Join-Path $PSScriptRoot 'build'
+if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
+    throw 'Build on Windows x64 with PowerShell 7.'
+}
+if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$') { throw 'Invalid version.' }
+$out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $null = New-Item -ItemType Directory -Path $out -Force
-$goPath = (Get-Command $Go -CommandType Application).Source
-$resPath = (Get-Command $Windres -CommandType Application).Source
+$goPath = (Get-Command $Go -CommandType Application | Select-Object -First 1).Source
+$resPath = (Get-Command $Windres -CommandType Application | Select-Object -First 1).Source
 $prev = @{}
-foreach ($key in 'CGO_ENABLED','GOOS','GOARCH') { $prev[$key] = [Environment]::GetEnvironmentVariable($key) }
+foreach ($key in 'CGO_ENABLED','GOOS','GOARCH','GOMAXPROCS','GOMEMLIMIT') { $prev[$key] = [Environment]::GetEnvironmentVariable($key) }
 Push-Location -LiteralPath $PSScriptRoot
 try {
     $env:CGO_ENABLED = '0'
     $env:GOOS = 'windows'
     $env:GOARCH = 'amd64'
+    $env:GOMAXPROCS = '2'
+    $env:GOMEMLIMIT = '512MiB'
     & "$PSScriptRoot/resources/Make-Icon.ps1" -Windres $resPath
-    & $goPath test -mod=readonly ./...
+    & $goPath test -mod=readonly -p 2 ./...
     if ($LASTEXITCODE) { throw 'Manager tests failed' }
-    & $goPath build -mod=readonly -trimpath -ldflags='-s -w -H=windowsgui' -o "$out/manager.exe" .
+    & $goPath build -mod=readonly -p 2 -buildvcs=false -trimpath -ldflags="-s -w -H=windowsgui -X main.version=$Version" -o (Join-Path $out 'manager.exe') .
     if ($LASTEXITCODE) { throw 'Manager build failed' }
-    if (!$ManagerOnly) {
-        Set-Location -LiteralPath $Core
-        & $goPath test -mod=readonly -tags with_gvisor ./component/adaptivemanager ./component/routesync
-        if ($LASTEXITCODE) { throw 'Core tests failed' }
-        & $goPath build -mod=readonly -tags with_gvisor -trimpath -ldflags='-s -w' -o "$out/verge-mihomo-adaptive.exe" .
-        if ($LASTEXITCODE) { throw 'Core build failed' }
-    }
-    Write-Host "Built in $out"
+    Write-Host "Built Adaptive Rule Manager $Version in $out"
 } finally {
     Pop-Location
     foreach ($key in $prev.Keys) { [Environment]::SetEnvironmentVariable($key, $prev[$key]) }
