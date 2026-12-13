@@ -10,7 +10,7 @@ import path from 'node:path'
 import tls from 'node:tls'
 import {setTimeout as delay} from 'node:timers/promises'
 import {fileURLToPath} from 'node:url'
-import {checkPublished, openPublisher} from './publisher.mjs'
+import {checkPublished, openPublisher, openTicket} from './publisher.mjs'
 
 const directory = path.dirname(fileURLToPath(import.meta.url))
 const app = path.dirname(directory)
@@ -28,7 +28,7 @@ const publisherDirectory = path.join(root,'publisher')
 await mkdir(publisherDirectory)
 const sockets = new Set(), servers = [], deliveries = [], assertions = []
 const counts = {directTLS:0,proxyTLS:0,applicationBytes:0,proxyConnects:0}
-let proc, cfg, logs=''
+let proc, cfg, checkedPortable=false
 
 async function until(label,fn,timeout=10000) {
   const end=Date.now()+timeout
@@ -74,7 +74,7 @@ function api(endpoint,method='GET',body) {
     const req=http.request({socketPath:pipe,path:endpoint,method,agent:false,headers:{'Content-Type':'application/json'},timeout:18000},res=>{
       let buf=''
       res.on('data',b=>buf+=b)
-      res.on('end',()=>{try{resolve({code:res.statusCode,data:buf?JSON.parse(buf):null})}catch(e){reject(new Error(buf.slice(0,300)))}})
+      res.on('end',()=>{try{resolve({code:res.statusCode,data:buf?JSON.parse(buf):null})}catch{reject(new Error('Invalid JSON from isolated core'))}})
     })
     req.on('timeout',()=>req.destroy(new Error('IPC timeout')))
     req.on('error',reject)
@@ -89,7 +89,7 @@ async function manager(command={action:'status'}) {
 async function change(action,fields={}) {
   const status=await manager()
   const result=await manager({action,scope:status.scope,revision:status.revision,...fields})
-  assert.equal(result.error,undefined,'Manager rejected ' + action + ': ' + (result.error || ''))
+  assert.ok(result.error === undefined, 'Manager rejected ' + action)
   return result
 }
 async function add(domain,action,fields={}) {
@@ -98,28 +98,31 @@ async function add(domain,action,fields={}) {
 }
 async function apply() {
   const result=await api('/configs','PUT',{payload:JSON.stringify(cfg)})
-  assert.equal(result.code,204,JSON.stringify(result))
+  assert.equal(result.code,204,'Test configuration rejected')
 }
 async function start() {
-  logs=''
   const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.toUpperCase().startsWith('CLASH_') && !k.toUpperCase().startsWith('CVA_') && k!=='VERGE_ROUTE_SYNC_KEY'))
   Object.assign(env,{CVA_RULE_DIR:publisherDirectory,CVA_RULE_PORT:String(rulePort),CVA_SITE_PORT:String(sitePort),GOMAXPROCS:'2',GOMEMLIMIT:'512MiB'})
-  proc=spawn(binary,['-d',root,'-f','-','-ext-ctl-pipe',pipe],{cwd:root,windowsHide:true,env,stdio:['pipe','pipe','pipe']})
-  proc.stdout.on('data',b=>logs+=b)
-  proc.stderr.on('data',b=>logs+=b)
+  proc=spawn(binary,['-d',root,'-f','-','-ext-ctl-pipe',pipe],{cwd:root,windowsHide:true,env,stdio:['pipe','ignore','ignore']})
   proc.stdin.end(JSON.stringify(cfg))
-  await until('core startup',async()=>{ if(proc.exitCode!==null)throw new Error('Core exited '+logs);return (await api('/version')).code===200 })
+  await until('core startup',async()=>{ if(proc.exitCode!==null)throw new Error('Core exited with code '+proc.exitCode);return (await api('/version')).code===200 })
   await apply()
   const ready = await until('manager and publisher startup', async () => {
     const live = await manager()
     return live.active && live.publisher?.consoleURL && live
   })
-  const address = ready.publisher.consoleURL
-  await until('current publisher shortcut', async () => {
+  publisher = await openTicket(ready.publisher.consoleURL, rulePort, sitePort)
+  if (!checkedPortable) {
+    // CVA_RULE_DIR also enables the old portable shortcut for this private
+    // fixture. It is independent of the one-use ticket issued by protocol 2.
     const shortcut = await readFile(path.join(publisherDirectory,'admin.url'),'utf8')
-    return shortcut.match(/^URL=(.+)$/m)?.[1].trim() === address
-  })
-  publisher = await openPublisher(address, rulePort, sitePort)
+    const portable = shortcut.match(/^URL=(.+)$/m)?.[1].trim()
+    assert.ok(portable && portable !== ready.publisher.consoleURL, 'Invalid portable shortcut')
+    await openPublisher(portable, rulePort, sitePort)
+    await openPublisher(portable, rulePort, sitePort)
+    checkedPortable = true
+    console.log('PASS single-use pipe ticket and independent portable shortcut')
+  }
   const state = await publisher.api('/api/state')
   if (!state.bound) await publisher.api('/api/action',{action:'bind',scope:(await manager()).scope})
 }
@@ -346,12 +349,12 @@ try {
   pass('clear-history persists without deleting manual rules')
   const directBefore=counts.directTLS
   let measured=await manager({action:'probe',scope,domain:'tls.manager.test',port:tlsDirect})
-  assert.equal(measured.error,undefined,JSON.stringify(measured))
+  assert.ok(measured.error === undefined, 'Proxy probe failed')
   assert.equal(measured.probe.direct,undefined);assert.equal(measured.probe.proxy.successes,3)
   assert.equal(counts.directTLS,directBefore)
   pass('proxy-only probe does not dial direct')
   measured=await manager({action:'probe',scope,domain:'tls.manager.test',port:tlsDirect,includeDirect:true})
-  assert.equal(measured.error,undefined,JSON.stringify(measured))
+  assert.ok(measured.error === undefined, 'Dual probe failed')
   for(const name of ['direct','proxy']) {
     const value=measured.probe[name]
     assert.equal(value.total,3);assert.equal(value.successes,3);assert.equal(value.samples.length,3)
@@ -381,9 +384,6 @@ try {
   const result={passed:true,assertions,requests:deliveries.length,counts,core:binary,completedAt:new Date().toISOString()}
   await writeFile(path.join(app,'build/integration-result.json'),JSON.stringify(result,null,2))
   console.log('ALL PASS',assertions.length,'groups,',deliveries.length,'single-delivery requests')
-} catch(error) {
-  console.error(logs.slice(-6000))
-  throw error
 } finally {
   await stop()
   dns.close()

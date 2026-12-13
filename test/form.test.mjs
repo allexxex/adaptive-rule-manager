@@ -47,7 +47,7 @@ async function start() {
   }
   const commands = []
   const context = vm.createContext({
-    document, window: { innerWidth: 1300 }, Option: Control, URL, managerSession: 'fixture',
+    document, window: { innerWidth: 1300 }, Option: Control, URL, AbortSignal, managerSession: 'fixture',
     clearTimeout() {}, setTimeout() {}, setInterval() {}, clearInterval() {},
     async fetch(path, options) {
       if (path === '/api/command') {
@@ -116,6 +116,88 @@ test('draft survives a new revision, scope changes and an unbound publisher bloc
   await get('rule-form').dispatch('submit')
   assert.equal(commands.length, 0)
   assert.match(get('rule-publication').textContent, /切换/)
+})
+
+const testEntry = digit => 'http://127.0.0.1:12345/open/' + digit.repeat(64)
+
+async function publisherWindow() {
+  const { app, state, get } = await start()
+  const tabs = []
+  app.window.open = (href, target) => {
+    assert.ok(href === 'about:blank' && target === '_blank')
+    const tab = {
+      opener: app.window, closed: false, cleared: false,
+      sessionStorage: { removeItem(key) { tab.cleared = key === 'manager' } },
+      location: { href, replace(url) { tab.destination = url } },
+      close() { tab.closed = true },
+    }
+    tabs.push(tab)
+    return tab
+  }
+  state.publisher.consoleURL = testEntry('a')
+  await app.refresh()
+  assert.ok(vm.runInContext('!("consoleURL" in ui.data.publisher)', app))
+  return { app, state, get, tabs, button: get('publisher-button') }
+}
+
+test('publisher clicks request fresh tickets, stay locked during a poll and allow an old portable URL', async () => {
+  const { app, state, tabs, button } = await publisherWindow()
+  const original = app.fetch
+  const gate = Promise.withResolvers()
+  app.fetch = async (route, options) => {
+    assert.ok(route === '/api/status' && options.method === 'GET' && options.cache === 'no-store')
+    assert.ok(options.credentials === 'omit' && options.headers['X-Manager-Session'] === 'fixture')
+    assert.ok(tabs.length === 1 && tabs[0].opener === null && tabs[0].cleared)
+    await gate.promise
+    return original(route, options)
+  }
+  const first = button.dispatch('click')
+  assert.equal(button.disabled, true)
+  await button.dispatch('click')
+  app.fetch = original
+  await app.refresh()
+  assert.equal(button.disabled, true)
+  assert.equal(tabs.length, 1)
+  state.publisher.consoleURL = testEntry('b')
+  gate.resolve()
+  await first
+  assert.ok(tabs[0].destination === testEntry('b') && !button.disabled)
+  state.publisher.consoleURL = testEntry('c')
+  await button.dispatch('click')
+  await button.dispatch('click')
+  assert.ok(tabs.length === 3 && tabs.slice(1).every(tab => tab.destination === testEntry('c')))
+  assert.ok(vm.runInContext('!("consoleURL" in ui.data.publisher)', app))
+})
+
+test('publisher handles suspended or blocked tabs, scope changes and failure without exposing a URL', async () => {
+  const { app, state, tabs, get, button } = await publisherWindow()
+  const open = app.window.open
+  app.window.open = () => null
+  await button.dispatch('click')
+  assert.match(get('toast').textContent, /拦截/)
+  app.window.open = open
+  const original = app.fetch
+  let now = Date.now()
+  app.Date = { now: () => now }
+  app.fetch = async (...args) => {
+    now += 61000
+    return original(...args)
+  }
+  await button.dispatch('click')
+  app.fetch = async () => { throw new Error(testEntry('d')) }
+  await button.dispatch('click')
+  assert.ok(!get('toast').textContent.includes('/open/'))
+  app.fetch = original
+  state.publisher.consoleURL = 'https://invalid.test/'
+  await button.dispatch('click')
+  state.publisher.consoleURL = testEntry('e')
+  const scope = state.scope
+  state.scope = 'b'.repeat(64)
+  await button.dispatch('click')
+  assert.ok(tabs.length === 4 && tabs.every(tab => tab.closed && !tab.destination))
+  state.scope = scope
+  await button.dispatch('click')
+  assert.ok(tabs[4].destination === testEntry('e') && !button.disabled)
 })
 
 test('publisher validation checks a whole TCP tuple and rejects widened or leaked rules', () => {

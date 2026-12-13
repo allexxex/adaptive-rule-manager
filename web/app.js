@@ -9,6 +9,8 @@ const ui = {
   selectedKind: "history",
   loading: false,
   busy: false,
+  publisherAvailable: false,
+  publisherOpening: false,
   probing: false,
   probeKey: "",
   probes: new Map(),
@@ -151,9 +153,10 @@ function badge(text, kind) {
   return element("span", `badge ${kind || ""}`, text);
 }
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const response = await fetch(path, {
     method: body ? "POST" : "GET",
+    signal,
     credentials: "omit",
     cache: "no-store",
     headers: { "X-Manager-Session": managerSession, ...(body ? { "Content-Type": "application/json" } : {}) },
@@ -174,6 +177,9 @@ async function api(path, body) {
 function acceptStatus(data) {
   const previousScope = ui.data.scope;
   if (!Array.isArray(data.rules) || !Array.isArray(data.history)) return;
+  // Polls only indicate availability. Never keep a launch ticket in UI state.
+  ui.publisherAvailable = !!RulePolicy.consoleURL(data.publisher?.consoleURL);
+  if (data.publisher) delete data.publisher.consoleURL;
   ui.data = data;
   ui.online = true;
   if (previousScope && previousScope !== data.scope) {
@@ -249,13 +255,43 @@ function render() {
   updateControls();
 }
 
-function publisherConsoleURL() {
-  return RulePolicy.consoleURL(ui.data.publisher?.consoleURL);
+async function openPublisher() {
+  if (ui.publisherOpening || !ui.online || !ui.publisherAvailable) return;
+  // Reserve the tab during the user gesture. Detach it before awaiting IPC.
+  const tab = window.open("about:blank", "_blank");
+  if (!tab) {
+    toast("浏览器拦截了新窗口。请允许此页面打开弹窗后重试。", true);
+    return;
+  }
+  ui.publisherOpening = true;
+  renderPublisher();
+  const scope = ui.data.scope;
+  const started = Date.now();
+  try {
+    tab.opener = null;
+    // A new tab can inherit a copy of this tab's session storage.
+    try { tab.sessionStorage.removeItem("manager"); } catch { /* storage disabled */ }
+    const status = await api("/api/status", undefined, AbortSignal.timeout(8000));
+    if (tab.closed) return;
+    const url = RulePolicy.consoleURL(status.publisher?.consoleURL);
+    // A suspended tab can resume long after the core's 60 second deadline.
+    if (!url || !status.active || status.scope !== scope || ui.data.scope !== scope ||
+        Date.now() - started >= 45000 || tab.location.href !== "about:blank") {
+      throw new Error();
+    }
+    tab.location.replace(url);
+  } catch {
+    if (!tab.closed) tab.close();
+    toast("无法打开订阅发布设置。请确认当前节点和本地规则发布器状态后重试。", true);
+  } finally {
+    ui.publisherOpening = false;
+    renderPublisher();
+  }
 }
 
 function renderPublisher() {
   const publisher = ui.data.publisher;
-  $("publisher-button").disabled = !ui.online || !publisherConsoleURL();
+  $("publisher-button").disabled = !ui.online || !ui.publisherAvailable || ui.publisherOpening;
   if (!ui.online) {
     $("publisher-state").textContent = "等待兼容内核";
     $("publisher-detail").textContent = "请运行支持管理器协议 2 的 Clash Verge Adaptive。";
@@ -790,10 +826,7 @@ $("reload-rule").addEventListener("click", async () => {
 });
 $("rule-form").addEventListener("input", previewPublication);
 $("rule-form").addEventListener("change", previewPublication);
-$("publisher-button").addEventListener("click", () => {
-  const url = publisherConsoleURL();
-  if (url) window.open(url, "_blank", "noopener,noreferrer");
-});
+$("publisher-button").addEventListener("click", openPublisher);
 $("rule-dialog").addEventListener("cancel", (event) => { if (ui.busy) event.preventDefault(); });
 $("confirm-cancel").addEventListener("click", () => finishConfirm(false));
 $("confirm-ok").addEventListener("click", () => finishConfirm(true));

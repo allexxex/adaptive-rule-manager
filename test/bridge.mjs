@@ -5,7 +5,7 @@ import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import net from 'node:net'
-import { checkPublished, openPublisher } from './publisher.mjs'
+import { assertRejectedTicket, checkPublished, openTicket } from './publisher.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const fixture = JSON.parse(await readFile(process.argv[2], 'utf8'))
@@ -44,12 +44,12 @@ try {
   const {origin,hash,hostname}=new URL(info.url)
   assert.equal(hostname,'127.0.0.1')
   const session = hash.slice(1)
-  assert.match(session,/^[a-f0-9]{64}$/)
+  assert.ok(/^[a-f0-9]{64}$/.test(session), 'Invalid manager session')
   async function api(route, body) {
     const res=await fetch(origin+route,{method:body?'POST':'GET',headers:{'X-Manager-Session':session,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,redirect:'error',signal:AbortSignal.timeout(25000)})
-    const data=await res.json()
-    assert.equal(res.status,200,data.error)
-    assert.equal(data.error,undefined)
+    const data=await res.json().catch(() => { throw new Error('Invalid manager response on ' + route) })
+    assert.equal(res.status,200,'Manager rejected ' + route)
+    assert.ok(data.error === undefined, 'Manager error on ' + route)
     return data
   }
   assert.equal((await fetch(origin+'/api/status')).status,401)
@@ -66,17 +66,34 @@ try {
   const exported=await api('/api/export')
   assert.equal(exported.rules.length,status.rules.length+1)
   assert.equal(exported.history,undefined)
-  assert.equal(exported.publisher,undefined)
+  assert.ok(!('publisher' in exported) && !/consoleURL|\/open\/|cva_rule_admin/i.test(JSON.stringify(exported)),
+    'Export included publisher access data')
   assert.equal(exported.rules.find(r=>r.domain===rule.domain).processPath,target.processPath)
   const undo=await api('/api/command',{action:'undo',scope:status.scope,revision:save.revision})
   assert.deepEqual(undo.rules,status.rules)
   console.log('PASS save, export without history, undo through desktop bridge')
-  const publisher = await openPublisher(status.publisher.consoleURL, fixture.rulePort, fixture.sitePort)
+  const current = () => api('/api/status')
+  const ticket = async () => (await current()).publisher?.consoleURL
+  const first = await ticket()
+  const firstPanel = await openTicket(first, fixture.rulePort, fixture.sitePort)
+  const second = await ticket()
+  assert.ok(first !== second, 'Manager reused a publisher ticket')
+  const publisher = await openTicket(second, fixture.rulePort, fixture.sitePort)
+  await firstPanel.api('/api/state')
+  console.log('PASS fresh publisher tickets, session continuity and cookie-free replay rejection')
+  if (process.env.MANAGER_VERIFY_TICKET_EXPIRY === '1') {
+    const unused = await ticket()
+    assert.ok(unused !== first && unused !== second, 'No fresh ticket for expiry check')
+    await delay(61000)
+    await assertRejectedTicket(unused, fixture.rulePort)
+    await openTicket(await ticket(), fixture.rulePort, fixture.sitePort)
+    await publisher.api('/api/state')
+    console.log('PASS unused ticket expires after 60 seconds, refresh and existing session work')
+  }
   const host = 'shared.bridge.test'
   const port = fixture.directPort
   const localOnlyDomains = ['private-process.manager.test','private-suffix.manager.test',
     'private-allports.manager.test','private-time.manager.test','192.0.2.77']
-  const current = () => api('/api/status')
   async function edit(action, fields = {}) {
     const before = await current()
     assert.equal(before.scope, fixture.scope)
