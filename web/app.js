@@ -200,10 +200,12 @@ async function refresh(showToast = false) {
     const status = await api("/api/status");
     if (ui.busy || ui.data !== previous) return;
     acceptStatus(status);
-    $("last-updated").textContent = `最后同步 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+    $("last-updated").textContent = `本机刷新 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
     if (showToast) toast("记录已刷新");
   } catch (error) {
     ui.online = false;
+    ui.publisherAvailable = false;
+    ui.data = { ...ui.data, publisher: null };
     render();
     $("notice").hidden = false;
     $("notice").textContent = readableError(error);
@@ -290,7 +292,17 @@ async function openPublisher() {
 }
 
 function renderPublisher() {
-  const publisher = ui.data.publisher;
+  const publisher = ui.online ? ui.data.publisher : null;
+  const scope = ui.data.active ? ui.data.scope : "";
+  const bound = !!scope && publisher?.bound === scope;
+  const sync = RulePolicy.publisherSync(publisher, scope);
+  const failed = bound && !!publisher.error;
+  // Clear values even when the row is hidden. No fallback to another account.
+  $("publisher-sync").hidden = !sync;
+  $("publisher-sync-user").textContent = sync?.id || "";
+  $("publisher-sync-label").textContent = sync?.time ? "上次同步成功（北京时间）" : "同步状态";
+  $("publisher-sync-time").textContent = sync?.time || sync?.status || "";
+  $("publisher-state").classList.toggle("failed", failed);
   $("publisher-button").disabled = !ui.online || !ui.publisherAvailable || ui.publisherOpening;
   if (!ui.online) {
     $("publisher-state").textContent = "等待兼容内核";
@@ -298,17 +310,22 @@ function renderPublisher() {
   } else if (!publisher) {
     $("publisher-state").textContent = "订阅发布器未启用";
     $("publisher-detail").textContent = "在配套客户端的“自适应分流”中找到“本地规则发布器”，点击“开启本机服务”。仅本机规则无需开启。";
+  } else if (!bound) {
+    $("publisher-state").textContent = publisher.bound ? "发布已暂停" : "尚未绑定发布环境";
+    $("publisher-detail").textContent = "请在发布设置中核对网站、配置、网络和节点，授权当前环境后再同步。";
   } else {
-    $("publisher-state").textContent = publisher.status || "订阅发布设置";
-    const bound = publisher.bound && publisher.bound === ui.data.scope;
-    const schedule = [publisher.uploadMinutes && `上传周期 ${publisher.uploadMinutes} 分钟`, publisher.pullMinutes && `建议拉取周期 ${publisher.pullMinutes} 分钟`].filter(Boolean);
     const mode = publisher.local ? "本机发布" : "远程发布";
-    if (publisher.version) schedule.unshift(`${mode} · 版本 ${publisher.version}`);
+    $("publisher-state").textContent = failed
+      ? (publisher.local ? "本机发布失败" : "本次同步失败")
+      : publisher.status || mode;
+    const schedule = [publisher.uploadMinutes && `上传周期 ${publisher.uploadMinutes} 分钟`, publisher.pullMinutes && `建议拉取周期 ${publisher.pullMinutes} 分钟`].filter(Boolean);
+    if (Number(publisher.version) > 0) schedule.unshift(`${mode} · 版本 ${publisher.version}`);
     else schedule.unshift(mode);
-    $("publisher-detail").textContent = (bound
-      ? [...schedule, "保存候选后，还需等待发布和订阅更新"].join("，") + "。"
-      : "请在发布设置中绑定当前范围。范围变化时发布会暂停。")
-      + (publisher.error ? ` ${readableError(publisher.error)}` : "");
+    let note = "保存候选后，还需等待发布和订阅更新。";
+    if (publisher.local) note = "仅在本机发布，不同步到网站。";
+    else if (!sync) note = "未提供同步用户 ID，同步时间未知。切换网站后请核对账号，旧版客户端或网站可能不支持此功能。";
+    if (failed) note = "请打开订阅发布设置查看失败原因。";
+    $("publisher-detail").textContent = schedule.join("，") + "。" + note;
   }
 }
 

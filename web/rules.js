@@ -19,7 +19,30 @@ function rulePriority(rule) {
     + canonicalDomain(rule.domain).length * 4 + (rule.port ? 1 : 0);
 }
 
+// This is a server confirmation, never the time of a local refresh or edit.
+// Validate the UTC calendar date before applying the fixed Beijing offset.
+function beijingSyncTime(value) {
+  if (typeof value !== "string") return "";
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?(?:Z|\+00:00)$/.exec(value);
+  if (!match || match[1] === "0001-01-01T00:00:00") return "";
+  const utc = new Date(match[1] + "Z");
+  if (!Number.isFinite(utc.getTime()) || utc.toISOString().slice(0, 19) !== match[1]) return "";
+  const local = new Date(utc.getTime() + 8 * 3600000);
+  if (local.getUTCFullYear() > 9999) return "";
+  return local.toISOString().slice(0, 19).replace("T", " ") + " UTC+8";
+}
+
 globalThis.RulePolicy = Object.freeze({
+  publisherSync(publisher, scope) {
+    // An environment can be reused with a different site or account. Only
+    // pair fields from this response, even when the version hasn't changed.
+    if (!publisher || publisher.local || !scope || publisher.bound !== scope) return null;
+    const id = publisher.syncUserId;
+    if (typeof id !== "string" || !/^[0-9A-F]{12}$/.test(id)) return null;
+    const time = beijingSyncTime(publisher.syncedAt);
+    const unknown = !!publisher.syncedAt || Number(publisher.version) > 0;
+    return { id, time, status: time ? "" : unknown ? "同步时间未知" : "待首次同步" };
+  },
   expiresAt(value, previous = 0, now = Date.now()) {
     if (value === "keep") return previous || 0;
     if (value === undefined || value === null || value === "" || value === "0") return 0;

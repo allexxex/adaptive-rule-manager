@@ -69,6 +69,8 @@ async function start() {
 
 test('real form handlers preview, serialize permanent and per-program rules, and guard changes', async () => {
   const { get, state, commands, choice, app } = await start()
+  Object.assign(state.publisher, { local: false, syncUserId: '0123456789AB', syncedAt: '2026-12-14T02:20:30Z' })
+  await app.refresh()
   const target = { domain: 'sample.test', port: 443, network: 'tcp', processPath: 'C:\\example.exe' }
   app.openRule(null, target)
   assert.equal(get('rule-expiry').value, '0')
@@ -76,6 +78,7 @@ test('real form handlers preview, serialize permanent and per-program rules, and
   assert.equal(get('save-rule').disabled, false)
   await get('rule-form').dispatch('submit')
   assert.equal(commands.length, 1)
+  assert.deepEqual(Object.keys(commands[0]).sort(), ['action', 'revision', 'rule', 'scope'])
   assert.deepEqual(commands[0].rule, { domain: target.domain, port: 443, match: 'exact', action: 'PROXY', expiresAt: 0, processPath: '' })
   app.openRule(state.rules[0])
   assert.ok(get('rule-domain').readOnly && get('rule-port').readOnly)
@@ -119,6 +122,75 @@ test('draft survives a new revision, scope changes and an unbound publisher bloc
 })
 
 const testEntry = digit => 'http://127.0.0.1:12345/open/' + digit.repeat(64)
+
+test('publisher always pairs the current user with the last confirmed server time, including after a failure', async () => {
+  const { app, state, get, commands } = await start()
+  const panel = () => [get('publisher-sync').hidden, get('publisher-sync-user').textContent,
+    get('publisher-sync-time').textContent]
+  const publisher = state.publisher
+  Object.assign(publisher, { local: false, version: 3, syncUserId: '0123456789AB', syncedAt: '2026-12-14T02:20:30.123Z' })
+  await app.refresh()
+  assert.deepEqual(panel(), [false, '0123456789AB', '2026-12-14 10:20:30 UTC+8'])
+  assert.match(get('publisher-sync-label').textContent, /上次同步成功/)
+  assert.match(get('last-updated').textContent, /本机刷新/)
+  publisher.error = 'synthetic-publisher-error'
+  await app.refresh()
+  assert.match(get('publisher-state').textContent, /本次同步失败/)
+  assert.doesNotMatch(get('publisher-detail').textContent, /synthetic-publisher-error/)
+  assert.deepEqual(panel(), [false, '0123456789AB', '2026-12-14 10:20:30 UTC+8'])
+  // Same account and unchanged version, a newly confirmed upload.
+  delete publisher.error
+  publisher.syncedAt = '2026-12-14T02:25:45Z'
+  await app.refresh()
+  assert.deepEqual(panel(), [false, '0123456789AB', '2026-12-14 10:25:45 UTC+8'])
+  // Same network, node, version and revision, but a different account.
+  publisher.syncUserId = 'ABCDEF123456'
+  delete publisher.syncedAt
+  await app.refresh()
+  assert.deepEqual(panel(), [false, 'ABCDEF123456', '同步时间未知'])
+  publisher.version = 0
+  await app.refresh()
+  assert.deepEqual(panel(), [false, 'ABCDEF123456', '待首次同步'])
+  assert.equal(get('publisher-sync-label').textContent, '同步状态')
+  delete publisher.syncUserId
+  await app.refresh()
+  assert.deepEqual(panel(), [true, '', ''])
+  assert.match(get('publisher-detail').textContent, /旧版/)
+  assert.deepEqual(commands, [])
+})
+
+test('disconnected, inactive, local, unbound and missing publisher clear all visible and hidden account text', async () => {
+  const { app, state, get, commands } = await start()
+  const remote = { ...state.publisher, local: false, syncUserId: '0123456789AB', syncedAt: '2026-12-14T12:00:00Z' }
+  function blank() {
+    assert.ok(get('publisher-sync').hidden)
+    assert.equal(get('publisher-sync-user').textContent, '')
+    assert.equal(get('publisher-sync-time').textContent, '')
+  }
+  async function restore() {
+    state.publisher = { ...remote }
+    state.active = true
+    await app.refresh()
+    assert.equal(get('publisher-sync-user').textContent, remote.syncUserId)
+  }
+  for (const patch of [{ local: true }, { bound: '' }, { bound: 'other' }, { syncUserId: '' }, null]) {
+    await restore()
+    state.publisher = patch && { ...remote, ...patch }
+    await app.refresh()
+    blank()
+    if (patch?.local) assert.match(get('publisher-detail').textContent, /仅在本机/)
+    if (patch?.bound === '') assert.match(get('publisher-state').textContent, /尚未绑定/)
+  }
+  await restore()
+  state.active = false
+  await app.refresh()
+  blank()
+  await restore()
+  app.fetch = async () => { throw new Error('offline') }
+  await app.refresh()
+  blank()
+  assert.deepEqual(commands, [])
+})
 
 async function publisherWindow() {
   const { app, state, get } = await start()

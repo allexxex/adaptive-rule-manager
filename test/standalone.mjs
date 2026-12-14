@@ -76,10 +76,25 @@ try {
   assert.equal((await request('/api/command', { action: 'publish' })).status, 400)
   const status = await (await request('/api/status')).json()
   assert.deepEqual(status, demo)
+  Object.assign(demo.publisher, { local: false, status: '远程发布', version: 3,
+    syncUserId: '0123456789AB', syncedAt: '2026-12-14T02:20:30.123Z' })
+  const remote = await (await request('/api/status')).json()
+  assert.equal(remote.publisher.syncUserId, demo.publisher.syncUserId)
+  assert.equal(remote.publisher.syncedAt, demo.publisher.syncedAt)
   const exported = await (await request('/api/export')).json()
   assert.deepEqual(exported.rules, demo.rules)
   assert.deepEqual(Object.keys(exported).sort(), ['exportedAt', 'node', 'rules', 'scope', 'version'])
   assert.ok(!JSON.stringify(exported).includes('only-history.test'))
+  for (const value of ['syncUserId', 'syncedAt', demo.publisher.syncUserId, demo.publisher.syncedAt]) {
+    assert.ok(!JSON.stringify(exported).includes(value), 'Export included publisher sync metadata')
+  }
+  delete demo.publisher.syncedAt
+  delete demo.publisher.syncUserId
+  const legacy = await (await request('/api/status')).json()
+  assert.ok(!('syncedAt' in legacy.publisher) && !('syncUserId' in legacy.publisher))
+  assert.equal((await request('/api/command', { action: 'confirm' })).status, 400)
+  assert.deepEqual(commands, [])
+  console.log('PASS optional protocol-2 sync metadata is read-only, uncached and excluded from export')
   console.log('PASS manager version, embedded UI, local session, protocol 2 and export boundary')
   const edit = { action: 'upsert', scope, revision: 37, rule: {
     domain: 'example.test', match: 'exact', port: 443, processPath: '', expiresAt: 0, action: 'PROXY',
@@ -96,6 +111,7 @@ try {
   console.log('PASS legacy replacement blocked before write, compatible peer restored without replay')
   if (process.argv.includes('--hold')) {
     // For a local UI review only. Share the readiness path, never the session URL.
+    demo.publisher = remote.publisher
     console.log('UI readiness', ready)
     await Promise.race([exit, delay(300000, undefined, { ref: false })])
   }

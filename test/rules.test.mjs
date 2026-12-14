@@ -7,6 +7,37 @@ const context = vm.createContext({ URL });
 vm.runInContext(await readFile(new URL('../web/rules.js', import.meta.url), 'utf8'), context);
 const policy = context.RulePolicy;
 
+test('server confirmations use fixed Beijing time to whole seconds, including day and year rollovers', () => {
+  const publisher = { bound: 'scope', local: false, syncUserId: '0123456789AB', version: 3 };
+  for (const [syncedAt, expected] of [
+    ['2026-12-14T02:20:30.999Z', '2026-12-14 10:20:30 UTC+8'],
+    ['2026-12-31T16:00:00Z', '2027-01-01 00:00:00 UTC+8'],
+    ['2024-02-29T17:00:00.123456789Z', '2024-03-01 01:00:00 UTC+8'],
+    ['2026-05-01T07:00:00+00:00', '2026-05-01 15:00:00 UTC+8'],
+  ]) {
+    const sync = policy.publisherSync({ ...publisher, syncedAt }, 'scope');
+    assert.equal(sync.id, publisher.syncUserId);
+    assert.equal(sync.time, expected);
+  }
+});
+
+test('publisher display rejects orphan times, wrong IDs and invalid or ambiguous dates', () => {
+  const publisher = { bound: 'scope', local: false, syncUserId: '0123456789AB', syncedAt: '2026-01-01T00:00:00Z' };
+  for (const syncUserId of [undefined, null, '', 123456789012, '0123456789ab', '0123456789AB ', '0123456789AG',
+    '0123456789AB1234', ['0123456789AB'], '<script>']) {
+    assert.equal(policy.publisherSync({ ...publisher, syncUserId }, 'scope'), null);
+  }
+  for (const syncedAt of ['2026-02-29T12:00:00Z', '2026-01-01T24:00:00Z', '2026-01-01T00:00:00',
+    '2026-01-01T00:00:00+08:00', '2026-01-01', '0001-01-01T00:00:00Z', 'not-a-date', 1234, {}]) {
+    const result = policy.publisherSync({ ...publisher, syncedAt }, 'scope');
+    assert.equal(result.time, '');
+    assert.equal(result.status, '同步时间未知');
+  }
+  for (const patch of [{ local: true }, { bound: '' }, { bound: 'other' }]) {
+    assert.equal(policy.publisherSync({ ...publisher, ...patch }, 'scope'), null);
+  }
+});
+
 test('new rules without an explicit lifetime remain permanent', () => {
   for (const value of [undefined, null, '', '0']) assert.equal(policy.expiresAt(value, 999, 1000), 0);
   assert.equal(policy.expiresAt('keep', 123456, 1000), 123456);
